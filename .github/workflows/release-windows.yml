@@ -1,0 +1,112 @@
+name: Release Windows
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: windows-latest
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: "1"
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install stable Rust for Windows x64
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          Set-StrictMode -Version Latest
+
+          rustup toolchain install stable --profile minimal
+          rustup target add x86_64-pc-windows-msvc --toolchain stable
+          rustup default stable
+          rustup show active-toolchain
+
+      - name: Test
+        shell: pwsh
+        run: cargo test --locked
+
+      - name: Build Windows x64 release
+        shell: pwsh
+        run: cargo build --release --locked --target x86_64-pc-windows-msvc
+
+      - name: Package Windows release assets
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          Set-StrictMode -Version Latest
+
+          $tag = $env:GITHUB_REF_NAME
+          if ([string]::IsNullOrWhiteSpace($tag) -or $tag -notmatch "^v") {
+            throw "The workflow must run for a v* tag; received '$tag'."
+          }
+
+          # Git tag names can contain characters that are unsafe in a filename.
+          $safeTag = [regex]::Replace($tag, "[^0-9A-Za-z._-]", "-")
+          if ([string]::IsNullOrWhiteSpace($safeTag) -or $safeTag -in @(".", "..")) {
+            throw "The tag '$tag' cannot be represented safely in an asset filename."
+          }
+
+          $workspace = $env:GITHUB_WORKSPACE
+          $dist = Join-Path $workspace "dist"
+          $exe = Join-Path $workspace "target\x86_64-pc-windows-msvc\release\doh-pilot.exe"
+          if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) {
+            throw "Expected release executable was not found: $exe"
+          }
+
+          New-Item -ItemType Directory -Path $dist -Force | Out-Null
+          $baseName = "doh-pilot-windows-x86_64-$safeTag"
+          $stagedExe = Join-Path $dist "$baseName.exe"
+          $zipPath = Join-Path $dist "$baseName.zip"
+          $checksumPath = Join-Path $dist "$baseName.sha256"
+
+          Copy-Item -LiteralPath $exe -Destination $stagedExe -Force
+          Compress-Archive -LiteralPath $stagedExe -DestinationPath $zipPath -CompressionLevel Optimal -Force
+
+          $exeHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $stagedExe).Hash.ToLowerInvariant()
+          $zipHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $zipPath).Hash.ToLowerInvariant()
+          @(
+            "$exeHash  $(Split-Path -Leaf $stagedExe)"
+            "$zipHash  $(Split-Path -Leaf $zipPath)"
+          ) | Set-Content -LiteralPath $checksumPath -Encoding ascii
+
+          Get-ChildItem -LiteralPath $dist -File | Format-Table Name, Length
+
+      - name: Create or update GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          Set-StrictMode -Version Latest
+
+          $tag = $env:GITHUB_REF_NAME
+          $repo = $env:GITHUB_REPOSITORY
+          $dist = Join-Path $env:GITHUB_WORKSPACE "dist"
+          $assets = @(Get-ChildItem -LiteralPath $dist -File | ForEach-Object { $_.FullName })
+          if ($assets.Count -ne 3) {
+            throw "Expected exactly three release assets, found $($assets.Count)."
+          }
+
+          gh release view $tag --repo $repo --json tagName *> $null
+          $releaseExists = $LASTEXITCODE -eq 0
+          if ($releaseExists) {
+            gh release upload $tag --repo $repo --clobber $assets
+          } else {
+            gh release create $tag --repo $repo --verify-tag --generate-notes --title "DoHPilot $tag" $assets
+          }
